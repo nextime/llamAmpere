@@ -408,7 +408,146 @@ static cudaError_t ggml_cuda_memcpy_h2d_locked(void * dst, const void * src, siz
     return cudaSuccess;
 }
 
+// fork (RAMTIER): a host reader (llama's RAM tier) for the model file mappings. A copy from a mapping reads its pageable fragments through it into two event-guarded pinned staging buffers per device, so the driver never faults the mapping in; registered fragments still DMA directly.
+typedef bool (*ggml_cuda_host_covers_fn)(void * user, const void * src, size_t n);
+typedef bool (*ggml_cuda_host_read_fn)(void * user, const void * src, size_t n, void * dst);
+static std::mutex               ggml_cuda_host_reader_mutex; // the registration and the staging buffers
+static ggml_cuda_host_covers_fn ggml_cuda_host_reader_covers = nullptr;
+static ggml_cuda_host_read_fn   ggml_cuda_host_reader_read   = nullptr;
+static void *                   ggml_cuda_host_reader_user   = nullptr;
+static std::atomic<bool>        ggml_cuda_host_reader_on{false};
+struct ggml_cuda_host_stage {
+    void *      buf[2]  = { nullptr, nullptr };
+    cudaEvent_t ev[2]   = { nullptr, nullptr };
+    bool        used[2] = { false, false };
+    size_t      size    = 0;
+    bool        failed  = false;
+};
+static ggml_cuda_host_stage ggml_cuda_host_stages[GGML_CUDA_MAX_DEVICES];
+static constexpr size_t ggml_cuda_host_stage_size = size_t(64) << 20;
+
+static void ggml_cuda_host_reader_set(ggml_cuda_host_covers_fn covers, ggml_cuda_host_read_fn read, void * user) {
+    std::lock_guard<std::mutex> lock(ggml_cuda_host_reader_mutex);
+    ggml_cuda_host_reader_on     = covers != nullptr && read != nullptr;
+    ggml_cuda_host_reader_covers = covers;
+    ggml_cuda_host_reader_read   = read;
+    ggml_cuda_host_reader_user   = user;
+    if (ggml_cuda_host_reader_on) {
+        return;
+    }
+    for (ggml_cuda_host_stage & st : ggml_cuda_host_stages) {
+        for (int k = 0; k < 2; ++k) {
+            if (st.ev[k]) {
+                (void) cudaEventSynchronize(st.ev[k]);
+                (void) cudaEventDestroy(st.ev[k]);
+            }
+            if (st.buf[k]) {
+                (void) cudaFreeHost(st.buf[k]);
+            }
+        }
+        st = ggml_cuda_host_stage();
+    }
+    (void) cudaGetLastError();
+}
+
+// false when the reader does not apply: nothing was enqueued and the caller copies as before
+static bool ggml_cuda_memcpy_h2d_read(void * dst, const void * src, size_t bytes, cudaStream_t stream, bool * split, cudaError_t * res) {
+    if (!ggml_cuda_host_reader_on.load(std::memory_order_acquire) || bytes < (size_t(256) << 10)) {
+        return false;
+    }
+    cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+    int dev = 0;
+    if (cudaStreamIsCapturing(stream, &cap) != cudaSuccess || cap != cudaStreamCaptureStatusNone ||
+            cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= GGML_CUDA_MAX_DEVICES) {
+        (void) cudaGetLastError();
+        return false;
+    }
+    std::lock_guard<std::mutex> rl(ggml_cuda_host_reader_mutex);
+    if (!ggml_cuda_host_reader_on || !ggml_cuda_host_reader_covers(ggml_cuda_host_reader_user, src, bytes)) {
+        return false;
+    }
+    struct frag { uintptr_t b, e; bool reg; };
+    std::vector<frag> frags;
+    {
+        std::lock_guard<std::mutex> lock(ggml_cuda_host_pin_mutex);
+        uintptr_t begin = (uintptr_t) src;
+        const uintptr_t end = begin + bytes;
+        auto next = ggml_cuda_host_pins.upper_bound(begin);
+        if (next != ggml_cuda_host_pins.begin()) {
+            auto previous = std::prev(next);
+            if (begin - previous->first < previous->second) { next = previous; }
+        }
+        while (begin < end) {
+            uintptr_t stop = end;
+            bool reg = false;
+            if (next != ggml_cuda_host_pins.end()) {
+                if (begin < next->first) { stop = std::min(end, next->first); }
+                else { stop = std::min(end, next->first + next->second); reg = true; ++next; }
+            }
+            frags.push_back({ begin, stop, reg });
+            begin = stop;
+        }
+    }
+    if (std::all_of(frags.begin(), frags.end(), [](const frag & f) { return f.reg; })) {
+        return false;
+    }
+    ggml_cuda_host_stage & st = ggml_cuda_host_stages[dev];
+    if (st.size == 0 && !st.failed) {
+        for (int k = 0; k < 2 && !st.failed; ++k) {
+            st.failed = cudaHostAlloc(&st.buf[k], ggml_cuda_host_stage_size, cudaHostAllocPortable) != cudaSuccess ||
+                        cudaEventCreateWithFlags(&st.ev[k], cudaEventDisableTiming) != cudaSuccess;
+        }
+        if (st.failed) {
+            (void) cudaGetLastError();
+            GGML_LOG_WARN("%s: no pinned staging for the host reader, copies from the model mapping fault it in\n", __func__);
+        } else {
+            st.size = ggml_cuda_host_stage_size;
+        }
+    }
+    if (st.failed) {
+        return false;
+    }
+    int k = 0;
+    char * d = (char *) dst;
+    *res = cudaSuccess;
+    for (const frag & f : frags) {
+        const size_t part = f.e - f.b;
+        if (f.reg) {
+            *res = cudaMemcpyAsync(d, (const void *) f.b, part, cudaMemcpyHostToDevice, stream);
+        }
+        for (size_t o = 0; !f.reg && o < part && *res == cudaSuccess; o += st.size) {
+            const size_t c = std::min(part - o, st.size);
+            if (st.used[k]) {
+                *res = cudaEventSynchronize(st.ev[k]); // the copy from this buffer two chunks ago is done
+            }
+            if (*res == cudaSuccess && !ggml_cuda_host_reader_read(ggml_cuda_host_reader_user, (const void *) (f.b + o), c, st.buf[k])) {
+                memcpy(st.buf[k], (const void *) (f.b + o), c);
+            }
+            if (*res == cudaSuccess) {
+                *res = cudaMemcpyAsync(d + o, st.buf[k], c, cudaMemcpyHostToDevice, stream);
+            }
+            if (*res == cudaSuccess) {
+                *res = cudaEventRecord(st.ev[k], stream);
+                st.used[k] = true;
+            }
+            k ^= 1;
+        }
+        if (*res != cudaSuccess) {
+            GGML_LOG_ERROR("%s: source=%p destination=%p fragment_bytes=%zu: %s\n", __func__, (const void *) f.b, (void *) d, part,
+                    cudaGetErrorString(*res));
+            return true;
+        }
+        d += part;
+    }
+    if (split) { *split = frags.size() > 1; }
+    return true;
+}
+
 cudaError_t ggml_cuda_memcpy_h2d_async(void * dst, const void * src, size_t bytes, cudaStream_t stream, bool * split) {
+    cudaError_t res = cudaSuccess;
+    if (ggml_cuda_memcpy_h2d_read(dst, src, bytes, stream, split, &res)) {
+        return res;
+    }
     std::lock_guard<std::mutex> lock(ggml_cuda_host_pin_mutex);
     return ggml_cuda_memcpy_h2d_locked(dst, src, bytes, stream, split);
 }
@@ -27558,7 +27697,10 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     if (strcmp(name, "ggml_backend_cuda_host_unpin") == 0) {
         return (void *)ggml_cuda_host_unpin;
     }
-    // fork (RAMTIER): undo many registrations with one device drain
+    // fork (RAMTIER): the host reader for the model mappings, and undoing many registrations with one device drain
+    if (strcmp(name, "ggml_backend_cuda_set_host_reader") == 0) {
+        return (void *) ggml_cuda_host_reader_set;
+    }
     if (strcmp(name, "ggml_backend_cuda_host_unpin_batch") == 0) {
         return (void *) ggml_cuda_host_unregister_batch;
     }

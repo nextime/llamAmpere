@@ -23,6 +23,7 @@ struct llama_moe_ramtier_state {
     size_t max_expert_bytes = 0; // largest one-expert copy (all its tensors)
     size_t n_experts        = 0;
     size_t ring_bytes       = 0; // the MoE cache's pinned upload ring for cold experts
+    bool   hooked           = false;
     std::unique_ptr<llama_moe_coldread> cold;
 
     llama_moe_ramtier_state() = default;

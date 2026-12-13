@@ -41,7 +41,28 @@ static size_t ramtier_env_mib(const char * name, size_t def) {
     return b;
 }
 
+// copies from a model mapping with pageable parts read them through the cold reader (ggml-cuda ggml_cuda_memcpy_h2d_async)
+static bool ramtier_hook_covers(void * user, const void * src, size_t n) {
+    return ((llama_moe_coldread *) user)->covers(src, n);
+}
+
+static bool ramtier_hook_read(void * user, const void * src, size_t n, void * dst) {
+    return ((llama_moe_coldread *) user)->read_many({ { src, n, dst } });
+}
+
+static void ramtier_set_hook(llama_moe_coldread * cold) {
+    ggml_backend_reg_t reg = ramtier_cuda_reg();
+    auto set = reg ? (void (*)(bool (*)(void *, const void *, size_t), bool (*)(void *, const void *, size_t, void *), void *))
+            ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_set_host_reader") : nullptr;
+    if (set) {
+        set(cold ? ramtier_hook_covers : nullptr, cold ? ramtier_hook_read : nullptr, cold);
+    }
+}
+
 llama_moe_ramtier_state::~llama_moe_ramtier_state() {
+    if (hooked) {
+        ramtier_set_hook(nullptr);
+    }
     if (cold) {
         const llama_moe_cold_stats st = cold->stats();
         if (st.reads > 0) {
@@ -370,6 +391,8 @@ void llama_moe_ramtier_prepare(const llama_model & model, size_t ink_cache_bytes
         tier.emplace_back((uintptr_t) r.first, (uintptr_t) r.first + r.second);
     }
     state->cold->set_tier(std::move(tier));
+    ramtier_set_hook(state->cold.get());
+    state->hooked = true;
     // prompt ubatches go through the MoE cache (routed experts only) rather than op offload, which uploads every layer's whole expert tensors
     setenv("LLAMA_MOE_CACHE_MAX_BATCH", "512", 0);
 
