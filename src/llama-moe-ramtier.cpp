@@ -370,6 +370,8 @@ void llama_moe_ramtier_prepare(const llama_model & model, size_t ink_cache_bytes
         tier.emplace_back((uintptr_t) r.first, (uintptr_t) r.first + r.second);
     }
     state->cold->set_tier(std::move(tier));
+    // prompt ubatches go through the MoE cache (routed experts only) rather than op offload, which uploads every layer's whole expert tensors
+    setenv("LLAMA_MOE_CACHE_MAX_BATCH", "512", 0);
 
     LLAMA_LOG_INFO("%s: [RAMTIER] %zu experts, %.2f GiB of %.2f GiB host experts page-locked in %zu runs (%s%s), ranked by %s, %zu left to the VRAM cache, cold experts read %s, %.0f ms\n",
             __func__, state->n_experts, pinned/GiB, total_bytes/GiB, state->runs.size(),

@@ -6,6 +6,7 @@
 #include "llama-impl.h"
 #include "llama-model.h"
 #include "llama-moe-nvme.h"
+#include "llama-moe-ramtier.h"
 
 #include <algorithm>
 #include <cstdlib>
@@ -48,6 +49,7 @@ bool llama_ink_stream::wanted(const llama_model & model) {
 }
 
 llama_ink_stream::llama_ink_stream(const llama_model & model, ggml_backend_t backend_gpu) : backend_gpu(backend_gpu) {
+    cold = llama_moe_ramtier_reader(model); // fork (RAMTIER)
     dev = ggml_backend_get_device(backend_gpu);
     if (dev == nullptr || ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_GPU ||
             model.devices.size() != 1 || model.devices[0].dev != dev) {
@@ -1034,9 +1036,12 @@ void llama_ink_stream::worker(int w) {
             if (p.src_stride > 0) {
                 const char * src_ptr = p.src;
                 for (size_t o = 0; o < p.len; o += p.slice_bytes, src_ptr += p.src_stride) {
-                    memcpy(ws.data[b] + o, src_ptr, p.slice_bytes);
+                    if (cold == nullptr || !cold->read(src_ptr, p.slice_bytes, ws.data[b] + o)) {
+                        memcpy(ws.data[b] + o, src_ptr, p.slice_bytes);
+                    }
                 }
-            } else if (nvme == nullptr || !nvme->read(p.src, p.len, ws.data[b])) {
+            } else if ((cold == nullptr || !cold->read(p.src, p.len, ws.data[b])) &&
+                    (nvme == nullptr || !nvme->read(p.src, p.len, ws.data[b]))) {
                 memcpy(ws.data[b], p.src, p.len);
             }
             {

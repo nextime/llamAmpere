@@ -27,6 +27,7 @@
 #include <vector>
 
 struct llama_model;
+class llama_moe_coldread;
 class  llama_moe_cache;
 
 struct llama_ink_stream_stats {
@@ -166,6 +167,8 @@ private:
         int                   next = 0;
     };
     std::vector<worker_state> wst;
+    // fork (RAMTIER): reads the experts outside the RAM tier with O_DIRECT, nullptr: memcpy
+    llama_moe_coldread * cold = nullptr;
     std::vector<std::thread>  threads;
 
     std::mutex mtx;            // request state

@@ -752,6 +752,137 @@ struct llama_moe_cache::impl {
         }
         return p;
     }
+    // fork (RAMTIER): uploads of experts outside the RAM tier read them with O_DIRECT into a pinned ring cut in segments; a segment is reused once the event recorded after its uploads completed, so reading one segment overlaps the DMA of the others
+    llama_moe_coldread * cold = nullptr;
+    struct cold_up { ggml_tensor * dst; const uint8_t * src; size_t offs; size_t len; };
+    struct cold_ring {
+        ggml_backend_buffer_ptr buf;
+        uint8_t * base = nullptr;
+        size_t size = 0, seg = 0, off = 0;
+        int n_seg = 4, cur = 0;
+        std::vector<ggml_backend_event_t> ev;
+        std::vector<ggml_backend_dev_t> ev_dev;
+        std::vector<uint8_t> pending;
+        std::vector<ggml_backend_t> users; // backends with uploads from segment cur
+        void advance() {
+            if (users.size() == 1 && ev_dev[cur] != ggml_backend_get_device(users[0])) {
+                if (ev[cur] != nullptr) {
+                    ggml_backend_event_free(ev[cur]);
+                }
+                ev_dev[cur] = ggml_backend_get_device(users[0]);
+                ev[cur] = ggml_backend_event_new(ev_dev[cur]);
+            }
+            if (users.size() == 1 && ev[cur] != nullptr) {
+                ggml_backend_event_record(ev[cur], users[0]);
+                pending[cur] = 1;
+            } else {
+                for (ggml_backend_t b : users) {
+                    ggml_backend_synchronize(b);
+                }
+            }
+            users.clear();
+            cur = (cur + 1) % n_seg;
+            off = 0;
+            if (pending[cur]) {
+                ggml_backend_event_synchronize(ev[cur]);
+                pending[cur] = 0;
+            }
+        }
+        ~cold_ring() {
+            for (size_t i = 0; i < ev.size(); ++i) {
+                if (ev[i] != nullptr) {
+                    if (pending[i]) {
+                        ggml_backend_event_synchronize(ev[i]);
+                    }
+                    ggml_backend_event_free(ev[i]);
+                }
+            }
+            for (ggml_backend_t b : users) {
+                ggml_backend_synchronize(b);
+            }
+        }
+    } cring;
+    size_t cring_bytes = 0;
+    bool cold_ring_ready() {
+        if (cring.base != nullptr || cring_bytes == 0) {
+            return cring.base != nullptr;
+        }
+        ggml_backend_buffer_type_t hb = devices.empty() ? nullptr : ggml_backend_dev_host_buffer_type(ggml_backend_get_device(devices[0].backend));
+        cring.buf.reset(hb ? ggml_backend_buft_alloc_buffer(hb, cring_bytes) : nullptr);
+        if (!cring.buf || !ggml_backend_buffer_is_host(cring.buf.get())) {
+            LLAMA_LOG_WARN("%s: [RAMTIER] no pinned upload ring: cold experts upload from the mapping\n", __func__);
+            cring.buf.reset();
+            cring_bytes = 0;
+            return false;
+        }
+        cring.base = (uint8_t *) ggml_backend_buffer_get_base(cring.buf.get());
+        cring.seg  = (ggml_backend_buffer_get_size(cring.buf.get()) / cring.n_seg) & ~(size_t) 4095;
+        cring.size = cring.seg*cring.n_seg;
+        cring.ev.assign(cring.n_seg, nullptr);
+        cring.ev_dev.assign(cring.n_seg, nullptr);
+        cring.pending.assign(cring.n_seg, 0);
+        return true;
+    }
+    uint8_t * cold_ring_take(size_t len) {
+        const size_t o = (cring.off + 4095) & ~(size_t) 4095;
+        if (o > cring.seg || len > cring.seg - o) {
+            return nullptr;
+        }
+        cring.off = o + len;
+        return cring.base + (size_t) cring.cur*cring.seg + o;
+    }
+    void cold_issue(ggml_backend_t backend, const cold_up & u, bool from_ring) {
+        if (backend == nullptr) {
+            ggml_backend_tensor_set(u.dst, u.src, u.offs, u.len);
+            return;
+        }
+        ggml_backend_tensor_set_async(backend, u.dst, u.src, u.offs, u.len);
+        if (from_ring && std::find(cring.users.begin(), cring.users.end(), backend) == cring.users.end()) {
+            cring.users.push_back(backend);
+        }
+    }
+    // uploads on backend, or synchronous with backend == nullptr; a segment's cold reads run in parallel, then its uploads are queued
+    void cold_set_batch(ggml_backend_t backend, const std::vector<cold_up> & ups) {
+        std::vector<llama_moe_cold_job> jobs;
+        std::vector<cold_up> staged;
+        auto flush = [&]() {
+            cold->read_many(jobs);
+            for (const auto & u : staged) {
+                cold_issue(backend, u, true);
+            }
+            jobs.clear();
+            staged.clear();
+        };
+        for (const cold_up & u : ups) {
+            if (!cold->covers(u.src, u.len) || cold->in_tier(u.src, u.len) || !cold_ring_ready()) {
+                cold_issue(backend, u, false);
+                continue;
+            }
+            for (size_t o = 0; o < u.len;) {
+                const size_t c = std::min(u.len - o, cring.seg);
+                uint8_t * dst = cold_ring_take(c);
+                if (dst == nullptr) {
+                    flush();
+                    cring.advance();
+                    dst = cold_ring_take(c);
+                }
+                jobs.push_back({ u.src + o, c, dst });
+                staged.push_back({ u.dst, dst, u.offs + o, c });
+                o += c;
+            }
+        }
+        flush();
+    }
+    void cold_set(ggml_backend_t backend, ggml_tensor * dst, const void * src, size_t offs, size_t len) {
+        if (cold != nullptr) {
+            cold_set_batch(backend, { { dst, (const uint8_t *) src, offs, len } });
+        } else if (backend) {
+            ggml_backend_tensor_set_async(backend, dst, src, offs, len);
+        } else {
+            ggml_backend_tensor_set(dst, src, offs, len);
+        }
+    }
+
     // fork (ONEGRAPH, LLAMA_MOE_ONEGRAPH=1, off by default): decode lookups on the GPU, misses served by a host worker
     // (llama-moe-onegraph.h). Declared last: it stops its worker before the rest of the cache goes away.
     // [INKTSPLIT] -sm tensor with LLAMA_INK_TSPLIT=1: the one device is the meta device and the banks are allocated in
@@ -803,6 +934,10 @@ struct llama_moe_cache::impl {
 
     impl(const llama_model & model, bool no_alloc, const std::vector<ggml_backend_t> & backends, const std::vector<ggml_backend_buffer_type_t> & bufts, size_t size, float cpu_share, bool ploan, int32_t moe_prefetch) :
             n_expert_used(model.hparams.n_expert_used_max()), layers(model.layers.size()), cpu_share(std::clamp(cpu_share, 0.0f, 1.0f)) {
+        if (const llama_moe_ramtier_state * tier = no_alloc ? nullptr : llama_moe_ramtier_get(model)) { // fork (RAMTIER)
+            cold = tier->cold.get();
+            cring_bytes = tier->ring_bytes;
+        }
         tsplit = model.split_mode() == LLAMA_SPLIT_MODE_TENSOR && llm_ink_tsplit_on(); // [INKTSPLIT]
         for (size_t i = 0; i < backends.size(); ++i) {
             const auto dev_type = ggml_backend_dev_type(ggml_backend_get_device(backends[i]));
@@ -1664,7 +1799,7 @@ struct llama_moe_cache::impl {
                 for (size_t ip = 0; ip < l.experts.size(); ++ip) {
                     const ggml_tensor * w    = l.experts[ip];
                     ggml_tensor       * bank = g.banks[ip];
-                    ggml_backend_tensor_set_async(nw_backend, bank, (const uint8_t *) w->data + e*w->nb[2], s*bank->nb[2], bank->nb[2]);
+                    cold_set(nw_backend, bank, (const uint8_t *) w->data + e*w->nb[2], s*bank->nb[2], bank->nb[2]);
                     stats_small.bytes += bank->nb[2];
                 }
                 n_swap++;
@@ -1790,7 +1925,7 @@ struct llama_moe_cache::impl {
                 for (size_t ip = 0; ip < l.experts.size(); ++ip) {
                     const ggml_tensor * w    = l.experts[ip];
                     ggml_tensor       * bank = g.banks[ip];
-                    ggml_backend_tensor_set(bank, (const uint8_t *) w->data + lru.key_expert(key)*w->nb[2], s*bank->nb[2], bank->nb[2]);
+                    cold_set(nullptr, bank, (const uint8_t *) w->data + lru.key_expert(key)*w->nb[2], s*bank->nb[2], bank->nb[2]);
                 }
             }
             n_seeded += rank.size();
@@ -2175,6 +2310,7 @@ struct llama_moe_cache::impl {
             }
             nvme->ensure_many(want);
         }
+        std::vector<cold_up> cold_ups; // fork (RAMTIER)
         for (size_t ip = 0; ip < l.experts.size(); ++ip) {
             const ggml_tensor * w    = l.experts[ip];
             ggml_tensor       * bank = g.banks[ip];
@@ -2185,6 +2321,12 @@ struct llama_moe_cache::impl {
                     n++;
                 }
                 const uint8_t * src = nvme ? host_src(w, fills[i].expert*w->nb[2], n*expert_size) : (const uint8_t *) w->data + fills[i].expert*w->nb[2];
+                if (cold != nullptr) {
+                    cold_ups.push_back({ bank, src, fills[i].slot*expert_size, n*expert_size });
+                    bytes += n*expert_size;
+                    i += n;
+                    continue;
+                }
                 if (tsplit) {
                     // [INKTSPLIT] whole experts at a slot offset: the meta buffer cuts the write per card. Synchronous:
                     // the backend was synchronized after the ids were read and nothing was queued on it since.
@@ -2195,6 +2337,9 @@ struct llama_moe_cache::impl {
                 bytes += n*expert_size;
                 i += n;
             }
+        }
+        if (!cold_ups.empty()) {
+            cold_set_batch(tsplit ? nullptr : backend, cold_ups);
         }
 
         stats & st = ids.size() <= (size_t) 8*n_expert_used ? stats_small : stats_large;
@@ -2355,7 +2500,7 @@ struct llama_moe_cache::impl {
                     const ggml_tensor * w    = l.experts[ip];
                     ggml_tensor       * bank = g.banks[ip];
                     const uint8_t * src = nvme ? host_src(w, e*w->nb[2], bank->nb[2]) : (const uint8_t *) w->data + e*w->nb[2];
-                    ggml_backend_tensor_set_async(backend, bank, src, s*bank->nb[2], bank->nb[2]);
+                    cold_set(backend, bank, src, s*bank->nb[2], bank->nb[2]);
                     stats_small.bytes += bank->nb[2];
                 }
                 n_swap++;
@@ -2818,7 +2963,7 @@ struct llama_moe_cache::impl {
                     ggml_backend_view_init(dst_view);
                     ggml_backend_tensor_copy_async(be, be, src_view, dst_view);
                 } else {
-                    ggml_backend_tensor_set(bank, (const uint8_t *) w->data + e*w->nb[2], v*bank->nb[2], bank->nb[2]);
+                    cold_set(nullptr, bank, (const uint8_t *) w->data + e*w->nb[2], v*bank->nb[2], bank->nb[2]);
                 }
             }
             kvtail_n_moved++;
@@ -3225,7 +3370,7 @@ struct llama_moe_cache::impl {
                 ops.push_back({ bank, offs, src, len });
             } else {
                 use_up = false;
-                ggml_backend_tensor_set(bank, src, offs, len);
+                cold_set(nullptr, bank, src, offs, len);
             }
         };
         if (ploan_on) {
@@ -3287,7 +3432,7 @@ struct llama_moe_cache::impl {
         }
         if (!ops.empty() && !(use_up && up(ops))) {
             for (const auto & op : ops) {
-                ggml_backend_tensor_set(op.dst, op.src, op.offs, op.len);
+                cold_set(nullptr, op.dst, op.src, op.offs, op.len);
             }
         }
         if (ploan_on) {
@@ -3453,7 +3598,7 @@ struct llama_moe_cache::impl {
                     const size_t expert_size = bank->nb[2];
                     for (size_t k = 0; k < n; ) {
                         size_t run = w->nb[2] == expert_size ? n - k : 1;
-                        ggml_backend_tensor_set(bank, (const uint8_t *) w->data + (e + k)*w->nb[2], (s + k)*expert_size, run*expert_size);
+                        cold_set(nullptr, bank, (const uint8_t *) w->data + (e + k)*w->nb[2], (s + k)*expert_size, run*expert_size);
                         bytes += run*expert_size;
                         k += run;
                     }
