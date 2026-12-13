@@ -27558,6 +27558,10 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     if (strcmp(name, "ggml_backend_cuda_host_unpin") == 0) {
         return (void *)ggml_cuda_host_unpin;
     }
+    // fork (RAMTIER): undo many registrations with one device drain
+    if (strcmp(name, "ggml_backend_cuda_host_unpin_batch") == 0) {
+        return (void *) ggml_cuda_host_unregister_batch;
+    }
     // fork (SURGE-cache, elastic KV): buffer type of a device, then map/unmap pages of one of its buffers
     if (strcmp(name, "ggml_backend_cuda_elastic_buffer_type") == 0) {
         return (void *) +[](ggml_backend_dev_t dev) -> ggml_backend_buffer_type_t {

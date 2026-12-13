@@ -1,4 +1,5 @@
 #include "llama-mmap.h"
+#include "llama-moe-ramtier.h"
 
 #include "llama-impl.h"
 #include "llama-ple-prefetch.h"
@@ -755,7 +756,8 @@ struct llama_mmap::impl {
         int flags = MAP_SHARED;
         if (numa) { prefetch = 0; }
 #ifdef __linux__
-        if (posix_fadvise(fd, 0, 0, POSIX_FADV_SEQUENTIAL)) {
+        // fork (RAMTIER): the experts are read with O_DIRECT and the rest of the file mostly at random after load
+        if (!llama_moe_ramtier_requested() && posix_fadvise(fd, 0, 0, POSIX_FADV_SEQUENTIAL)) {
             LLAMA_LOG_WARN("warning: posix_fadvise(.., POSIX_FADV_SEQUENTIAL) failed: %s\n",
                     strerror(errno));
         }

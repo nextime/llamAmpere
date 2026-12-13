@@ -11,6 +11,7 @@
 #include "ggml.h"
 #include "ggml-backend.h"
 #include "ggml-moe-onegraph.h"
+#include "llama-moe-coldread.h"
 
 #include <atomic>
 #include <condition_variable>
@@ -39,9 +40,11 @@ struct llama_moe_og {
     // nullptr-safe factory: returns nullptr (and logs why) if the device cannot run it
     // pins: the host expert ranges the GPU copies from (page-locked read-only and mapped here)
     // pf_k > 0 enables non-blocking async layer-ahead expert prefetch into bank tail slots
+    // fork (RAMTIER): with stage_bytes > 0 pins are the RAM tier's runs; the worker reads a copy source outside them with the cold reader (no CUDA call) into a pinned mapped staging buffer
     static llama_moe_og * create(ggml_backend_t main, ggml_backend_buffer_type_t buft, int32_t n_expert, int32_t n_rows,
                                  const std::vector<std::pair<void *, size_t>> & pins, serve_fn serve, snapshot_fn snapshot,
-                                 int mode_val = llama_moe_og::mode(), int32_t pf_k = 0, int32_t pf_budget = 0);
+                                 int mode_val = llama_moe_og::mode(), int32_t pf_k = 0, int32_t pf_budget = 0,
+                                 size_t stage_bytes = 0, llama_moe_coldread * stage_reader = nullptr);
     ~llama_moe_og();
 
     int active_mode() const { return mode_val; }
@@ -85,6 +88,13 @@ private:
     void (*pf_bind)(void *, void *) = nullptr;
     std::vector<void *> pinned; // release tokens; each token releases exactly one registration
     std::vector<og_alias> aliases; // sorted, immutable after create: the host worker maps copy sources
+    // fork (RAMTIER): one staging buffer is enough, a lookup with copies holds the GPU until k_moe_og_apply ran and the next lookup is published by a later kernel on the same stream
+    ggml_backend_buffer_t buf_stage = nullptr;
+    uint8_t * stage_host = nullptr;
+    uintptr_t stage_dev  = 0;
+    size_t    stage_size = 0;
+    llama_moe_coldread * stage_reader = nullptr;
+    std::vector<llama_moe_cold_job> stage_jobs; // worker only
     ggml_context * ctx_dev = nullptr;
     ggml_backend_buffer_t buf_dev     = nullptr;
     ggml_backend_buffer_t buf_ring    = nullptr;

@@ -564,6 +564,15 @@ static void og_pf_worker_main(int dev, ggml_moe_og_pf_ring * pf) {
                 continue;
             }
             const int slot = ly.pf_base + set * slot_stride + j;
+            // fork (RAMTIER): only page-locked experts (without the RAM tier, all of them); a demand miss stages the others
+            bool pinned_src = true;
+            for (int ip = 0; ip < ly.n_tensors && pinned_src; ++ip) {
+                const void * src_ptr = (const void *) (uintptr_t) (ly.host_base[ip] + (uint64_t) e * ly.host_stride[ip]);
+                pinned_src = ggml_cuda_host_pin_contains(src_ptr, (size_t) ly.copy_bytes[ip]);
+            }
+            if (!pinned_src) {
+                continue;
+            }
             bool ok = true;
             uint64_t cbytes = 0;
             for (int ip = 0; ip < ly.n_tensors; ++ip) {
@@ -807,8 +816,14 @@ void * ggml_backend_cuda_moe_og_pin_alias(ggml_backend_t backend, void * ptr, si
         return nullptr;
     }
     *dev = dev_ptr;
-    GGML_LOG_INFO("%s: page-locked %.1f MiB, %s device address (%s)\n", __func__, size/1048576.0,
-            ptr == *dev ? "same" : "mapped", owned ? "registered here" : "borrowed");
+    // fork (RAMTIER): the tier can lend thousands of ranges
+    if (owned) {
+        GGML_LOG_INFO("%s: page-locked %.1f MiB, %s device address (registered here)\n", __func__, size/1048576.0,
+                ptr == *dev ? "same" : "mapped");
+    } else {
+        GGML_LOG_DEBUG("%s: page-locked %.1f MiB, %s device address (borrowed)\n", __func__, size/1048576.0,
+                ptr == *dev ? "same" : "mapped");
+    }
     return (void *) token;
 }
 

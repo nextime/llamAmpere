@@ -1,4 +1,6 @@
 #include "llama-model-loader.h"
+#include "llama-moe-ramtier-plan.h"
+#include "llama-moe-ramtier.h"
 #include "llama-ait-format.h"
 
 #include "ggml-alloc.h"
@@ -801,44 +803,13 @@ static void overlay_bank_keep(ggml_context * ctx, const gguf_context * gguf, con
     }
     std::ifstream rank_file(rank_path, std::ios::binary);
     std::vector<char> list((std::istreambuf_iterator<char>(rank_file)), std::istreambuf_iterator<char>());
-    uint32_t head[6] = {};
-    if (list.size() < sizeof(head) || memcmp(list.data(), "STRP", 4) != 0) {
-        throw std::runtime_error(format("LLAMA_MOE_BANK_KEEP: %s is not a ranked STRP list (file is %zu bytes, no STRP header)",
-            rank_path, list.size()));
+    llama_strp_list strp;
+    std::string strp_err;
+    if (!llama_strp_parse(list.data(), list.size(), strp, strp_err)) {
+        throw std::runtime_error(format("LLAMA_MOE_BANK_KEEP: %s %s", rank_path, strp_err.c_str()));
     }
-    memcpy(head, list.data(), sizeof(head));
-    const uint32_t n_layer_list = head[2], n_expert_list = head[3], count = head[5];
-    // Two on-disk forms of the same list: "4-byte" = header + count u32 pairs; "8-byte" = the same plus a trailing u32 per
-    // (layer, expert) slot holding that slot's list position (UINT32_MAX when unlisted). Accept both, never guess.
-    const size_t n_slots = (size_t) n_layer_list*n_expert_list;
-    const size_t pair_bytes = sizeof(head) + (size_t) count*sizeof(uint32_t);
-    if (head[1] != 1 || n_layer_list == 0 || n_layer_list > 4096 || n_expert_list == 0 || n_expert_list > 4096 ||
-            count == 0 || count > head[4] || head[4] > n_slots ||
-            (list.size() != pair_bytes && list.size() != pair_bytes + n_slots*sizeof(uint32_t))) {
-        throw std::runtime_error(format("LLAMA_MOE_BANK_KEEP: %s has a bad STRP header or size (%zu bytes; version %u, %u layers x %u experts, "
-            "%u listed): expected %zu bytes (4-byte pairs) or %zu bytes (pairs + per-slot rank table)", rank_path, list.size(), head[1],
-            n_layer_list, n_expert_list, count, pair_bytes, pair_bytes + n_slots*sizeof(uint32_t)));
-    }
-    std::vector<uint32_t> rank(n_slots, UINT32_MAX);
-    for (uint32_t i = 0; i < count; ++i) {
-        uint32_t p;
-        memcpy(&p, list.data() + sizeof(head) + (size_t) i*sizeof(p), sizeof(p));
-        const uint32_t il = p & 0xFFFF, e = p >> 16;
-        if (il >= n_layer_list || e >= n_expert_list || rank[(size_t) il*n_expert_list + e] != UINT32_MAX) {
-            throw std::runtime_error(format("LLAMA_MOE_BANK_KEEP: %s entry %u (layer %u expert %u) is out of range or repeated",
-                rank_path, i, il, e));
-        }
-        rank[(size_t) il*n_expert_list + e] = i;
-    }
-    if (list.size() != pair_bytes) {
-        for (size_t i = 0; i < n_slots; ++i) {
-            uint32_t v;
-            memcpy(&v, list.data() + pair_bytes + i*sizeof(v), sizeof(v));
-            if (v != rank[i]) {
-                throw std::runtime_error(format("LLAMA_MOE_BANK_KEEP: %s per-slot rank table disagrees with its pair list at slot %zu", rank_path, i));
-            }
-        }
-    }
+    const uint32_t n_layer_list = strp.n_layer, n_expert_list = strp.n_expert;
+    const std::vector<uint32_t> & rank = strp.rank;
 
     // (rank, layer, slot) of every bank expert; unlisted experts rank last
     struct bank_expert { uint32_t rank; int layer; int slot; };
@@ -2788,8 +2759,8 @@ void llama_model_loader::init_mappings(bool prefetch, llama_mlocks * mlock_mmaps
 
             // fork (NVMETIER / PINHOST): excluded ranges are not prefetched into the file mapping
             llama_mmap::ranges excluded = lazy.for_file(idx);
-            const bool nvme_tier = llama_moe_nvme_enabled();
-            if (nvme_tier) {
+            // fork (RAMTIER): the tier page-locks or reads the experts itself
+            if (llama_moe_nvme_enabled() || llama_moe_ramtier_requested()) {
                 for (const auto & [name, weight] : weights_map) {
                     if (weight.idx == idx && llama_moe_nvme_is_expert_name(name.c_str())) {
                         excluded.emplace_back(weight.offs, weight.offs + ggml_nbytes(weight.tensor));

@@ -1256,6 +1256,11 @@ struct llama_model {
     const llama_ink_host_buffer * ink_host_buffer() const;
     std::shared_ptr<void> ink_host_pin() const;
     void ink_host_pin_set(std::shared_ptr<void> state) const;
+    // fork (RAMTIER): llama_moe_ramtier_state, released before the mappings
+    std::shared_ptr<void> moe_ramtier() const;
+    void moe_ramtier_set(std::shared_ptr<void> state) const;
+    // fork (RAMTIER): the live file mappings, a tensor borrower's included
+    std::vector<std::pair<const void *, size_t>> mapped_ranges() const;
 
     virtual void load_stats  (llama_model_loader & ml) = 0;
     virtual void load_hparams(llama_model_loader & ml) = 0;

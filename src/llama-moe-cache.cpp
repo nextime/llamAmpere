@@ -10,6 +10,7 @@
 #include "llama-model.h"
 #include "llama-moe-nvme.h"
 #include "llama-moe-onegraph.h"
+#include "llama-moe-ramtier.h"
 #include "ggml-h2d-budget.h"
 
 #include "ggml-cpp.h"
@@ -1358,11 +1359,19 @@ struct llama_moe_cache::impl {
             merged.emplace_back(p.data, p.size);
             prev_buf = p.buf;
         }
+        // fork (RAMTIER): only the tier's runs are page-locked (borrowed from the model); the worker reads the other experts into a staging buffer
+        size_t stage_bytes = 0;
+        llama_moe_coldread * tier_cold = nullptr;
+        if (const llama_moe_ramtier_state * tier = llama_moe_ramtier_get(model)) {
+            tier_cold = tier->cold.get();
+            merged = tier->runs;
+            stage_bytes = (size_t) GGML_MOE_OG_MAX_IDS * tier->max_expert_bytes + (size_t) GGML_MOE_OG_MAX_COPY * 8192;
+        }
         og.reset(llama_moe_og::create(devices[id].backend, devices[id].buft, og_n_expert, (int32_t) layers.size(), merged,
             [this](const ggml_moe_og_rec & rec, std::vector<ggml_moe_og_copy> & copies,
                    std::vector<std::pair<int32_t, int32_t>> & upd) { return og_serve(rec, copies, upd); },
             [this](int32_t * table) { og_snapshot(table); },
-            want_og, og_pf_k, og_pf_budget));
+            want_og, og_pf_k, og_pf_budget, want_og == 1 ? stage_bytes : 0, tier_cold));
         if (og && og->prefetch_active()) {
             og_pf_refresh(true);
             LLAMA_LOG_WARN("%s: [ONEGRAPH-PF] async layer-ahead expert prefetch on: k=%d budget=%d sets=%d (%d bank tail slots/group)\n",

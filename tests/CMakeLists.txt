@@ -187,6 +187,7 @@ llama_build_and_test(test-kld-topk.cpp)
 target_include_directories(test-kld-topk PRIVATE ${PROJECT_SOURCE_DIR}/tools/perplexity)
 llama_build_and_test(test-pass-scale.cpp) # [LOOPSCALE] per-pass expert row scales, absent = same graph
 llama_build_and_test(test-expmix.cpp) # [EXPMIX] hot/cold expert banks = the one-bank bits
+llama_build_and_test(test-moe-ramtier.cpp ${PROJECT_SOURCE_DIR}/src/llama-moe-ramtier-plan.cpp ${PROJECT_SOURCE_DIR}/src/llama-moe-coldread.cpp) # [RAMTIER] tier planning and the cold reader
 llama_build_and_test(test-gdn-prefix-lanes.cpp LABEL "turbo") # [TAG_GDN_REPLAY_LANES] per-lane prefix mask
 llama_build_and_test(test-sjkvarn-codec.cpp LABEL "turbo")
 target_include_directories(test-sjkvarn-codec PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src)

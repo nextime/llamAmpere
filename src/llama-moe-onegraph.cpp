@@ -35,7 +35,7 @@ bool llama_moe_og::is_explicit() {
 
 llama_moe_og * llama_moe_og::create(ggml_backend_t main, ggml_backend_buffer_type_t buft, int32_t n_expert, int32_t n_rows,
                                     const std::vector<std::pair<void *, size_t>> & pins, serve_fn serve, snapshot_fn snapshot,
-                                    int mode_val, int32_t pf_k, int32_t pf_budget) {
+                                    int mode_val, int32_t pf_k, int32_t pf_budget, size_t stage_bytes, llama_moe_coldread * stage_reader) {
     if (!main || (mode_val != 1 && mode_val != 2)) {
         return nullptr;
     }
@@ -114,6 +114,20 @@ llama_moe_og * llama_moe_og::create(ggml_backend_t main, ggml_backend_buffer_typ
     }
     og->ring = (ggml_moe_og_ring *) ggml_backend_buffer_get_base(og->buf_ring);
     memset(og->ring, 0, sizeof(ggml_moe_og_ring));
+    if (stage_bytes > 0 && stage_reader != nullptr) { // fork (RAMTIER)
+        og->buf_stage = ggml_backend_buft_alloc_buffer(host_buft, stage_bytes);
+        void * sdev = og->buf_stage && ggml_backend_buffer_get_type(og->buf_stage) == host_buft ?
+                host_alias(main, ggml_backend_buffer_get_base(og->buf_stage), ggml_backend_buffer_get_size(og->buf_stage)) : nullptr;
+        if (sdev == nullptr) {
+            LLAMA_LOG_WARN("%s: [ONEGRAPH] off: no pinned mapped staging (%.0f MiB) for the experts outside the RAM tier\n",
+                    __func__, stage_bytes/1048576.0);
+            return nullptr;
+        }
+        og->stage_host = (uint8_t *) ggml_backend_buffer_get_base(og->buf_stage);
+        og->stage_dev  = (uintptr_t) sdev;
+        og->stage_size = ggml_backend_buffer_get_size(og->buf_stage);
+        og->stage_reader = stage_reader;
+    }
     {
         void * ring_dev = host_alias(main, og->ring, sizeof(ggml_moe_og_ring));
         if (ring_dev == nullptr) {
@@ -232,6 +246,7 @@ llama_moe_og::~llama_moe_og() {
     for (void * p : pinned) {
         unpin(p);
     }
+    if (buf_stage)   { ggml_backend_buffer_free(buf_stage); }
     if (buf_dev)     { ggml_backend_buffer_free(buf_dev); }
     if (buf_pf_ring) { ggml_backend_buffer_free(buf_pf_ring); }
     if (buf_ring)    { ggml_backend_buffer_free(buf_ring); }
@@ -456,6 +471,8 @@ void llama_moe_og::run() {
                 int32_t reason = 0;
                 int32_t bad_k = -1, bad_v = 0;
                 bool mapped = true;
+                size_t stage_off = 0;
+                stage_jobs.clear();
                 for (auto & c : copies) {
                     if (c.src == 0 || c.dst == 0 || c.bytes == 0) {
                         LLAMA_LOG_ERROR("%s: [ONEGRAPH] invalid copy source\n", __func__);
@@ -464,6 +481,15 @@ void llama_moe_og::run() {
                         break;
                     }
                     void * dev = map_alias(c.src, c.bytes);
+                    if (dev == nullptr && stage_host != nullptr) {
+                        // fork (RAMTIER): a source outside the tier, read below with the lookup's other cold copies
+                        const size_t off = (stage_off + 4095) & ~(size_t) 4095;
+                        if (off <= stage_size && c.bytes <= stage_size - off) {
+                            stage_jobs.push_back({ (const void *) (uintptr_t) c.src, (size_t) c.bytes, stage_host + off });
+                            dev = (void *) (stage_dev + off);
+                            stage_off = off + (size_t) c.bytes;
+                        }
+                    }
                     if (dev == nullptr) {
                         LLAMA_LOG_ERROR("%s: [ONEGRAPH] copy source %p (%llu bytes) is not in a pinned expert range\n", __func__,
                                 (const void *) (uintptr_t) c.src, (unsigned long long) c.bytes);
@@ -472,6 +498,18 @@ void llama_moe_og::run() {
                         break;
                     }
                     c.src = (uint64_t) (uintptr_t) dev;
+                }
+                if (!stage_jobs.empty()) {
+                    if (!stage_reader->read_many(stage_jobs)) {
+                        LLAMA_LOG_ERROR("%s: [ONEGRAPH] RAM tier: a staged source is outside the model mapping\n", __func__);
+                        bad = true;
+                        reason |= 32;
+                    }
+                    // the staged bytes reach memory before the answer (memcpy may use non-temporal stores, which a release store does not order on x86)
+                    std::atomic_thread_fence(std::memory_order_seq_cst);
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+                    __builtin_ia32_sfence();
+#endif
                 }
                 if (!mapped) {
                     bad = true;

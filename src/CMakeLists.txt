@@ -49,6 +49,9 @@ set(LLAMA_CORE_SOURCES
     llama-moe-cache.cpp
     llama-moe-cache-policy.cpp
     llama-moe-ramlock.cpp
+    llama-moe-ramtier.cpp
+    llama-moe-ramtier-plan.cpp
+    llama-moe-coldread.cpp
     llama-moe-prefetch.cpp
     llama-moe-onegraph.cpp
     llama-ink-stream.cpp

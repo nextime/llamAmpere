@@ -4079,6 +4079,39 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         "warm the startup card hot set from measured expert usage (fn/fast profile format)",
         [](common_params &, const std::string & value) { common_set_env("GGML_MOE_CACHE_PROFILE_LOAD", value); }
     ));
+    // fork (RAMTIER)
+    add_opt(common_arg(
+        {"--moe-ram-mib"}, "N|auto|off",
+        "page-lock up to N MiB of the hottest host MoE experts the VRAM cache does not hold, ranked by --moe-profile, and read the other host experts with O_DIRECT (auto = the RAM left after the headroom and reserve; Linux, default: off)",
+        [](common_params &, const std::string & value) {
+            const bool digits = !value.empty() && value.size() <= 8 &&
+                    std::all_of(value.begin(), value.end(), [](char c) { return c >= '0' && c <= '9'; });
+            if (!(value == "off" || value == "auto" || digits)) {
+                throw std::invalid_argument("--moe-ram-mib expects a MiB count, auto or off");
+            }
+            common_set_env("LLAMA_MOE_RAMTIER_MIB", value);
+        }
+    ).set_env("LLAMA_ARG_MOE_RAM_MIB"));
+    add_opt(common_arg(
+        {"--moe-ram-headroom-mib"}, "N",
+        "RAM --moe-ram-mib leaves free, in MiB (default: max(2 GiB, 5% of the RAM limit))",
+        [](common_params &, int value) {
+            if (value <= 0) {
+                throw std::invalid_argument("--moe-ram-headroom-mib expects a positive MiB count");
+            }
+            common_set_env("LLAMA_MOE_RAMTIER_HEADROOM_MIB", std::to_string(value));
+        }
+    ).set_env("LLAMA_ARG_MOE_RAM_HEADROOM_MIB"));
+    add_opt(common_arg(
+        {"--moe-ram-reserve-mib"}, "N",
+        "RAM --moe-ram-mib leaves to the page cache for host tensors still read through the model mapping, in MiB (default: their size, at most max(4 GiB, 25% of the RAM limit))",
+        [](common_params &, int value) {
+            if (value < 0) {
+                throw std::invalid_argument("--moe-ram-reserve-mib expects a MiB count >= 0");
+            }
+            common_set_env("LLAMA_MOE_RAMTIER_RESERVE_MIB", std::to_string(value));
+        }
+    ).set_env("LLAMA_ARG_MOE_RAM_RESERVE_MIB"));
     add_opt(common_arg(
         {"--moe-cpu-split"}, {"--no-moe-cpu-split"},
         "host CPU threads compute part of each layer's experts that are not in VRAM, instead of copying their "

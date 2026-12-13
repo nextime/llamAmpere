@@ -55,6 +55,7 @@ struct llama_context::b1_warm_job {
 #include "llama-vram-ledger.h"
 #include "llama-ink-headloan.h"
 #include "llama-ink-host.h"
+#include "llama-moe-ramtier.h"
 #include "llama-moe-copy-dense.h"
 #include "llama-b1.h"
 #include "llama-ple-prefetch.h"
@@ -2549,6 +2550,8 @@ llama_context::llama_context(const llama_model & model, llama_context_params par
                 }
             }
             llama_ink_host_prepare(model, ink_buft);
+            // fork (RAMTIER): before the MoE cache, whose ONEGRAPH borrows the tier's registrations
+            llama_moe_ramtier_prepare(model, cparams.moe_cache_size != SIZE_MAX ? cparams.moe_cache_size : 0);
         }
         if (cparams.moe_cache_size > 0) {
             // fork (PLOAN / ING-S1): true when the prompt streamer below will lend this cache

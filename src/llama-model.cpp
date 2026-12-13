@@ -1837,6 +1837,8 @@ struct llama_model::impl {
 
     // Release buffer wrappers first, then CUDA registration, OS locks, and backing RAM.
     std::shared_ptr<void> ink_host_pin;
+    // fork (RAMTIER): after the mappings, so it is unpinned before they are unmapped
+    std::shared_ptr<void> moe_ramtier;
 
     // contexts where the model tensors metadata is stored as well as the corresponding buffers:
     std::vector<std::pair<ggml_context_ptr, std::vector<ggml_backend_buffer_ptr>>> ctxs_bufs;
@@ -1945,6 +1947,7 @@ llama_model::~llama_model() {
     // When a tensor borrower shares pimpl, ~impl() preserves the exact reverse teardown order.
     if (pimpl && pimpl.use_count() == 1) {
         pimpl->ink_host_pin.reset();
+        pimpl->moe_ramtier.reset(); // fork (RAMTIER)
     }
     llama_moe_nvme_global_release(this); // fork (NVMETIER): no-op unless LLAMA_MOE_NVME_TIER=1
     for (const void * data : moe_bank_registered) {
@@ -4234,6 +4237,26 @@ std::shared_ptr<void> llama_model::ink_host_pin() const {
 
 void llama_model::ink_host_pin_set(std::shared_ptr<void> state) const {
     pimpl->ink_host_pin = std::move(state);
+}
+
+std::shared_ptr<void> llama_model::moe_ramtier() const {
+    return pimpl->moe_ramtier;
+}
+
+void llama_model::moe_ramtier_set(std::shared_ptr<void> state) const {
+    pimpl->moe_ramtier = std::move(state);
+}
+
+std::vector<std::pair<const void *, size_t>> llama_model::mapped_ranges() const {
+    std::vector<std::pair<const void *, size_t>> out;
+    for (const impl * p = pimpl.get(); p != nullptr; p = p->tensor_donor.get()) {
+        for (const auto & m : p->mappings) {
+            if (m && !m->released() && m->addr() != nullptr) {
+                out.emplace_back(m->addr(), m->size());
+            }
+        }
+    }
+    return out;
 }
 
 std::map<ggml_backend_buffer_type_t, size_t> llama_model::memory_breakdown() const {
